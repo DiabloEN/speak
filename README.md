@@ -15,12 +15,15 @@ Mac: Apple Silicon (M1 и новее), macOS 14+. Если Apple блокиру�
 
 ![Английский интерфейс SPEAK! с аудиофайлом в очереди](assets/govori-screen.png)
 
-## Два режима
+В установленной версии для Windows кнопка **Обновления** появится в заголовке. При выходе нового Windows-релиза она подсветится и покажет номер версии. Нажмите её, чтобы скачать обновление и перезапустить приложение. Записи, расшифровки, очередь и ключ остаются в папке данных.
+
+## Режимы распознавания
 
 - **OpenAI API** работает с видеокартой любого производителя и на компьютерах со встроенной графикой. Нажмите **Ключ API** и вставьте ключ проекта с доступом к списку моделей и аудиотранскрипциям. Программа показывает доступные модели и приблизительную стоимость задания. Аудио отправляется в OpenAI по частям.
-- **NVIDIA GPU** обрабатывает запись на вашем компьютере. Кнопка **Настроить GPU** покажет состояние драйвера и библиотек. Если их не хватает, установите [драйвер NVIDIA](https://www.nvidia.com/en-us/drivers/), [CUDA Toolkit 12.9](https://developer.nvidia.com/cuda-12-9-1-download-archive) и [cuDNN 9 для CUDA 12](https://docs.nvidia.com/cudnn/latest/installation/backend/windows/), затем нажмите **Проверить снова**.
+- **Локально → Whisper · GPU** обрабатывает запись на видеокарте NVIDIA. Кнопка **Настроить GPU** покажет состояние драйвера и библиотек. Если их не хватает, установите [драйвер NVIDIA](https://www.nvidia.com/en-us/drivers/), [CUDA Toolkit 12.9](https://developer.nvidia.com/cuda-12-9-1-download-archive) и [cuDNN 9 для CUDA 12](https://docs.nvidia.com/cudnn/latest/installation/backend/windows/), затем нажмите **Проверить снова**.
+- **Локально → GigaAM v4 · CPU** в версии для Windows распознаёт русскую и английскую речь на процессоре и автоматически определяет язык. При первом запуске приложение скачивает модель (~247 МБ) и показывает прогресс. После загрузки распознавание работает без интернета. [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) · [Модель ONNX](https://huggingface.co/istupakov/gigaam-v4-onnx)
 
-Первое нажатие **Распознать** в режиме NVIDIA GPU скачает подходящую модель Whisper и сразу начнёт распознавание. Окно показывает процент и объём загрузки. Для следующих запусков модель берётся из `%LOCALAPPDATA%\Govori\models`. Источники моделей [Whisper large-v3](https://huggingface.co/Systran/faster-whisper-large-v3) и [Whisper small](https://huggingface.co/Systran/faster-whisper-small).
+Первое нажатие **Распознать** в режиме Whisper скачает подходящую модель и сразу начнёт распознавание. Окно показывает процент и объём загрузки. Локальные модели сохраняются в `%LOCALAPPDATA%\Govori\models`. [Whisper large-v3](https://huggingface.co/Systran/faster-whisper-large-v3) · [Whisper small](https://huggingface.co/Systran/faster-whisper-small)
 
 Программа ищет библиотеки NVIDIA в стандартных папках и в `PATH`. Можно также положить DLL в `cuda-libs` рядом с EXE, в `%LOCALAPPDATA%\Govori\cuda-libs` или указать каталог переменной `GOVORI_CUDA_DIR`. [Compute Capability видеокарт NVIDIA](https://developer.nvidia.com/cuda/gpus)
 

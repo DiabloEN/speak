@@ -20,7 +20,7 @@ foreach ($name in @('Main.xaml', 'Logo.xaml', 'engine.py', 'locale-en.json')) {
 }
 $icon = Join-Path $PSScriptRoot 'Govori.ico'
 if (Test-Path -LiteralPath $icon) { $options += "/win32icon:$icon" }
-$options += @('App.cs', 'CassetteFilm.cs', 'IdleMascot.cs', 'Cloud.cs', 'GpuInfo.cs', 'Runtime.cs', 'UiLanguage.cs', 'MicrophoneRecording.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$options += @('App.cs', 'CassetteFilm.cs', 'IdleMascot.cs', 'Cloud.cs', 'GpuInfo.cs', 'Runtime.cs', 'UiLanguage.cs', 'MicrophoneRecording.cs', 'Updates.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 if ($ExtraSource) { $options += $ExtraSource }
 & (Join-Path $framework 'csc.exe') @options
 if ($LASTEXITCODE -ne 0) { throw "Compiler exited with code $LASTEXITCODE" }

@@ -25,7 +25,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("ГОВОРИ!")]
 [assembly: AssemblyDescription("Расшифровка аудио и видео")]
-[assembly: AssemblyFileVersion("1.6.10.0")]
+[assembly: AssemblyFileVersion("1.6.12.0")]
 
 namespace Govori
 {
@@ -75,6 +75,14 @@ namespace Govori
         [STAThread]
         public static void Main(string[] files)
         {
+            if (Updates.TryRunWorker(files)) return;
+            if (Updates.IsInstalling())
+            {
+                UiLanguage.Load(Path.Combine(Desktop.DefaultDataDirectory, "ui-language.txt"));
+                MessageBox.Show(UiLanguage.Text("Обновление устанавливается. Приложение откроется автоматически."), UiLanguage.AppName);
+                return;
+            }
+
             using (var mutex = new Mutex(false, @"Local\Govori.WhisperDnd"))
             {
                 bool owned;
@@ -89,7 +97,9 @@ namespace Govori
                 try
                 {
                     var app = new Application();
-                    var window = new Desktop(files);
+                    UpdateSession resume = Updates.ReadSession(ref files);
+                    var window = new Desktop(files, resume: resume);
+                    Task.Run((Action)Updates.ClearOldDownloads);
                     app.Run(window.Window);
                 }
                 catch (Exception error)
@@ -161,6 +171,11 @@ namespace Govori
         private string cloudDiagnostic;
         private GpuInfo gpu;
         private Task<GpuInfo> gpuTask;
+        private Updates.Package availableUpdate;
+        private CancellationTokenSource updateDownload;
+        private bool checkingUpdate;
+        private int updatePercent;
+        private string resumeModel;
         private string librarySettingsPath { get { return Path.Combine(data, "recording-library.json"); } }
         private string historyPath { get { return Path.Combine(data, "history"); } }
         private string queuePath { get { return Path.Combine(data, "queue"); } }
@@ -171,7 +186,7 @@ namespace Govori
         { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Govori"); } }
         internal Window Window { get; private set; }
 
-        internal Desktop(string[] files, string dataDirectory = null)
+        internal Desktop(string[] files, string dataDirectory = null, UpdateSession resume = null)
         {
             data = dataDirectory ?? DefaultDataDirectory;
             UiLanguage.Load(languagePath);
@@ -229,6 +244,13 @@ namespace Govori
             foreach (MenuItem item in languageMenu.ContextMenu.Items)
                 item.Click += (s, e) => ChangeInterfaceLanguage((string)((MenuItem)s).Tag);
             RefreshLanguageMenu();
+            if (dataDirectory == null && Updates.IsInstalled())
+            {
+                var updateButton = Get<Button>("UpdateButton");
+                updateButton.Visibility = Visibility.Visible;
+                updateButton.Click += async (s, e) => await UpdateClicked();
+                Window.Loaded += async (s, e) => await CheckUpdate(false);
+            }
             Get<Button>("MinButton").Click += (s, e) => Window.WindowState = WindowState.Minimized;
             Get<Button>("MaxButton").Click += (s, e) => Window.WindowState = Window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
             Get<Button>("CloseButton").Click += (s, e) => Window.Close();
@@ -253,6 +275,7 @@ namespace Govori
             };
             Get<RadioButton>("GpuMode").Checked += (s, e) => RefreshMode();
             Get<RadioButton>("ApiMode").Checked += async (s, e) => { RefreshMode(); if (!cloudLoaded) await ReloadModels(false); };
+            Get<ComboBox>("LocalModels").SelectionChanged += (s, e) => RefreshMode();
             Get<Button>("GpuSetup").Click += async (s, e) => ShowGpu(await EnsureGpu());
             Window.Loaded += async (s, e) => { ResumeIdle(); await EnsureGpu(); };
             Get<ComboBox>("ApiModels").SelectionChanged += (s, e) => Refresh();
@@ -311,6 +334,7 @@ namespace Govori
             Get<ListBox>("JobsList").ItemsSource = items;
             Refresh();
             AddFiles(files);
+            if (resume != null) RestoreUpdateSession(resume);
         }
 
         private static object Load(string resource)
@@ -333,6 +357,14 @@ namespace Govori
         private Job Selected { get { return Get<ListBox>("JobsList").SelectedItem as Job; } }
         private T Playback<T>(string name) where T : class { return (T)playbackPanel.FindName(name); }
         private bool IsApi { get { return Get<RadioButton>("ApiMode").IsChecked == true; } }
+        private string LocalModel
+        {
+            get
+            {
+                var selected = Get<ComboBox>("LocalModels").SelectedItem as ComboBoxItem;
+                return selected == null ? "gpu" : (string)selected.Tag;
+            }
+        }
         private static bool SameSource(Job left, Job right)
         {
             string key = left.SourceId ?? left.Path;
@@ -531,8 +563,12 @@ namespace Govori
 
         private void RefreshMode()
         {
+            bool gigaam = !IsApi && LocalModel == "gigaam";
             Get<ComboBox>("ApiModels").Visibility = IsApi ? Visibility.Visible : Visibility.Collapsed;
-            Get<Button>("GpuSetup").Visibility = IsApi ? Visibility.Collapsed : Visibility.Visible;
+            Get<ComboBox>("LocalModels").Visibility = IsApi ? Visibility.Collapsed : Visibility.Visible;
+            Get<Button>("GpuSetup").Visibility = IsApi || gigaam ? Visibility.Collapsed : Visibility.Visible;
+            Get<ComboBox>("Language").Visibility = gigaam ? Visibility.Collapsed : Visibility.Visible;
+            Get<TextBlock>("GigaAmLanguage").Visibility = gigaam ? Visibility.Visible : Visibility.Collapsed;
             if (microphone == null && !IsApi) SetStatus("Временное аудио хранится только в памяти");
             else if (microphone == null && cloudDiagnostic != null) SetFailure(cloudDiagnostic);
             else if (microphone == null && cloudStatus != null) SetStatus(cloudStatus);
@@ -549,7 +585,8 @@ namespace Govori
             Get<TextBlock>("EmptyDetail").Text = UiLanguage.Text("Добавьте файл или запишите звук");
             Get<ListBox>("JobsList").Tag = !running;
             Get<Button>("ErrorButton").Visibility = selected != null && selected.Error != null ? Visibility.Visible : Visibility.Collapsed;
-            Get<Button>("RunButton").IsEnabled = running ? !stop.IsCancellationRequested : microphone == null && (selected == null || !selected.AudioRemoved);
+            Get<Button>("RunButton").IsEnabled = running ? !stop.IsCancellationRequested :
+                microphone == null && updateDownload == null && (selected == null || !selected.AudioRemoved);
             Get<Button>("RunButton").Content = UiLanguage.Text(running ? "■  Остановить" :
                 selected == null && queue.Count > 1 ? "▶  Распознать очередь" : "▶  Распознать");
             Get<Button>("RunButton").Background = running ? Pink : Lime;
@@ -558,10 +595,12 @@ namespace Govori
             Get<RadioButton>("ApiMode").IsEnabled = !running;
             Get<RadioButton>("GpuMode").IsEnabled = !running;
             Get<ComboBox>("Language").IsEnabled = !running;
+            Get<ComboBox>("LocalModels").IsEnabled = !running;
             Get<ComboBox>("ApiModels").IsEnabled = !running && !cloudBusy && models.Length > 0;
             Get<ProgressBar>("Progress").Visibility = running ? Visibility.Visible : Visibility.Collapsed;
             RefreshRecordingPanel();
             RefreshPlaybackPanel();
+            RefreshUpdateButton();
         }
 
         private static OpenFileDialog FilePicker()
@@ -729,9 +768,9 @@ namespace Govori
             var button = Get<Button>("GpuSetup");
             button.Content = UiLanguage.Text(gpuTask != null ? "Проверка GPU…" : gpu != null && gpu.Ready ? "О видеокарте" : "Настроить GPU");
             button.ToolTip = gpu == null ? null : Diagnostic.Display(gpu.Reason) ?? gpu.Name;
-            var radio = Get<RadioButton>("GpuMode");
-            radio.Content = gpu == null ? "NVIDIA · GPU" : gpu.ButtonLabel;
-            radio.ToolTip = gpu == null ? null : gpu.Name;
+            var whisper = (ComboBoxItem)Get<ComboBox>("LocalModels").Items[0];
+            whisper.Content = gpu == null || String.IsNullOrEmpty(gpu.Name) ? "Whisper · GPU" : "Whisper · " + gpu.ButtonLabel;
+            whisper.ToolTip = gpu == null ? null : gpu.Name;
         }
 
         private async Task<GpuInfo> ReadGpu()
@@ -839,7 +878,7 @@ namespace Govori
             var startButton = Get<Button>("RecordButton");
             var inputButton = Get<Button>("RecordingInputButton");
             Get<StackPanel>("RecordControls").Visibility = recording ? Visibility.Hidden : Visibility.Visible;
-            startButton.IsEnabled = stop == null && !recording;
+            startButton.IsEnabled = stop == null && !recording && updateDownload == null;
             inputButton.IsEnabled = startButton.IsEnabled;
             string inputName = recordingInput == null ? DefaultRecordingInputLabel() : recordingInput.Name;
             string inputHelp = UiLanguage.Format("Устройство записи: {0}", inputName);
@@ -875,7 +914,7 @@ namespace Govori
 
         private async Task RecordAudio()
         {
-            if (stop != null) return;
+            if (stop != null || updateDownload != null) return;
             if (microphone != null)
             {
                 StopRecording();
@@ -1297,7 +1336,7 @@ namespace Govori
 
         private async Task RunQueue()
         {
-            if (microphone != null) return;
+            if (microphone != null || updateDownload != null) return;
             if (stop != null)
             {
                 stop.Cancel();
@@ -1310,23 +1349,25 @@ namespace Govori
             if (previous == null && queue.Count == 0) PickFiles();
             if (previous == null && queue.Count == 0) return;
             if (IsApi && cloudBusy) { SetStatus("Загружаю модели OpenAI…"); return; }
+            string mode = IsApi ? "api" : LocalModel;
+            bool gigaam = mode == "gigaam";
             CloudModel model = null;
             string key = null;
             Runtime runtime;
             try
             {
-                if (IsApi)
+                if (mode == "api")
                 {
                     key = OpenAiKey();
                     if (!Cloud.ValidKey(key)) { if (EditKey()) await ReloadModels(true); return; }
                     model = Get<ComboBox>("ApiModels").SelectedItem as CloudModel;
                     if (model == null) { await ReloadModels(true); return; }
                 }
-                else
+                else if (mode == "gpu")
                 {
                     // A live check catches freshly installed libraries and driver changes.
                     var detected = await EnsureGpu();
-                    if (stop != null || closing) return;
+                    if (stop != null || closing || updateDownload != null || IsApi || LocalModel != mode) return;
                     if (!detected.Ready) { ShowGpu(detected); return; }
                 }
                 runtime = new Runtime();
@@ -1342,7 +1383,6 @@ namespace Govori
 
             Job[] batch = previous == null ? items.Where(item => !item.AudioRemoved && queue.Any(pending => SameSource(pending, item))).ToArray()
                 : new[] { previous };
-            string mode = model == null ? "gpu" : "api";
             string language = Convert.ToString(((ComboBoxItem)Get<ComboBox>("Language").SelectedItem).Tag);
             var progress = Get<ProgressBar>("Progress");
             var failures = new List<Job>();
@@ -1388,16 +1428,20 @@ namespace Govori
                                         string activity = Convert.ToString(message["activity"]);
                                         if (activity == "download")
                                         {
-                                            gpu = null;
-                                            job.Label = "Скачиваю Whisper…";
-                                            SetStatus("{0}  ·  {1}", job.DisplayName, new UiMessage("Скачиваю Whisper {0}…", message["model"]));
+                                            if (!gigaam) gpu = null;
+                                            job.Label = gigaam ? "Скачиваю GigaAM v4…" : "Скачиваю Whisper…";
+                                            SetStatus("{0}  ·  {1}", job.DisplayName, gigaam
+                                                ? new UiMessage("Скачиваю GigaAM v4…")
+                                                : new UiMessage("Скачиваю Whisper {0}…", message["model"]));
                                         }
                                         else if (activity == "load")
-                                            SetStatus("{0}  ·  {1}", job.Name, new UiMessage("Открываю Whisper {0} на GPU…", message["model"]));
+                                            SetStatus("{0}  ·  {1}", job.Name, gigaam
+                                                ? new UiMessage("Открываю GigaAM v4 на CPU…")
+                                                : new UiMessage("Открываю Whisper {0} на GPU…", message["model"]));
                                         else if (activity == "chunk")
                                             SetStatus("{0}  ·  {1}", job.Name, new UiMessage("Часть {0} · {1} – {2}", message["index"], message["start"], message["end"]));
-                                        SetHero(activity == "download" ? "СКАЧИВАЮ WHISPER" : "РАСПОЗНАЮ РЕЧЬ");
-                                        SetProgressName(activity == "download" ? "Загрузка Whisper" : "Ход распознавания");
+                                        SetHero(activity == "download" ? (gigaam ? "СКАЧИВАЮ GIGAAM V4" : "СКАЧИВАЮ WHISPER") : "РАСПОЗНАЮ РЕЧЬ");
+                                        SetProgressName(activity == "download" ? (gigaam ? "Загрузка GigaAM v4" : "Загрузка Whisper") : "Ход распознавания");
                                         progress.IsIndeterminate = true;
                                         break;
                                     case "download":
@@ -1408,8 +1452,8 @@ namespace Govori
                                             int downloaded = (int)Math.Min(100, received * 100.0 / total);
                                             progress.IsIndeterminate = false;
                                             progress.Value = downloaded;
-                                            job.Label = "Whisper · " + downloaded + "%";
-                                            SetStatus("Whisper  ·  {0} из {1}", ModelSize(received), ModelSize(total));
+                                            job.Label = (gigaam ? "GigaAM v4" : "Whisper") + " · " + downloaded + "%";
+                                            SetStatus(gigaam ? "GigaAM v4  ·  {0} из {1}" : "Whisper  ·  {0} из {1}", ModelSize(received), ModelSize(total));
                                         }
                                         break;
                                     case "done":
@@ -1430,7 +1474,7 @@ namespace Govori
                             Id = pending == null || history.Any(entry => entry.Id == pending.Id) ? Guid.NewGuid().ToString("N") : pending.Id,
                             SourceId = job.SourceId ?? job.Path,
                             Name = job.Name, Path = source, FromMicrophone = job.FromMicrophone,
-                            Model = model == null ? "Whisper " + engineModel + " · GPU" : model.Id,
+                            Model = model != null ? model.Id : (gigaam ? engineModel + " · CPU" : "Whisper " + engineModel + " · GPU"),
                             Cost = model == null ? (decimal?)null : seconds * model.PerMinute / 60
                         };
                         try { SaveResult(result, transcript); }
@@ -1459,7 +1503,8 @@ namespace Govori
                         job.Label = "Ошибка";
                         failures.Add(job);
                         if (Diagnostic.HasCodePrefix(job.RawError, "ENGINE-") || Diagnostic.HasCodePrefix(job.RawError, "WHISPER-") ||
-                            Diagnostic.HasCodePrefix(job.RawError, "GPU-") || Diagnostic.HasCodePrefix(job.RawError, "HISTORY-") ||
+                            Diagnostic.HasCodePrefix(job.RawError, "GPU-") || Diagnostic.HasCodePrefix(job.RawError, "GIGAAM-") ||
+                            Diagnostic.HasCodePrefix(job.RawError, "HISTORY-") ||
                             (model != null && !Diagnostic.HasCodePrefix(job.RawError, "AUDIO-"))) break;
                     }
                 }
@@ -1525,6 +1570,7 @@ namespace Govori
             if (stop != null && MessageBox.Show(Window, UiLanguage.Text("Остановить очередь и закрыть приложение?"), UiLanguage.AppName,
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) { e.Cancel = true; return; }
             closing = true;
+            if (updateDownload != null) updateDownload.Cancel();
             UpdateTranscriptionRendering();
             idleMascot.Pause();
             StopRecordingPlayback();
@@ -1590,6 +1636,7 @@ namespace Govori
             if (cloudBusy || (!forced && cloudLoaded)) return;
             var selector = Get<ComboBox>("ApiModels");
             var previous = selector.SelectedItem as CloudModel;
+            string previousId = previous == null ? resumeModel : previous.Id;
             cloudBusy = true;
             cloudLoaded = false;
             cloudDiagnostic = null;
@@ -1605,9 +1652,10 @@ namespace Govori
                 cloudLoaded = true;
                 selector.ItemsSource = models;
                 if (models.Length > 0)
-                    selector.SelectedItem = models.FirstOrDefault(m => previous != null && m.Id == previous.Id) ?? models[0];
+                    selector.SelectedItem = models.FirstOrDefault(m => m.Id == previousId) ?? models[0];
                 if (models.Length == 0)
                     throw new Diagnostic("OPENAI-NO-MODELS", "Проект OpenAI не вернул ни одной поддерживаемой модели для распознавания файлов. Проверьте доступ к транскрипции в настройках проекта.");
+                resumeModel = null;
                 cloudStatus = new UiMessage("OpenAI подключён  ·  моделей: {0}  ·  аудио отправляется в API при запуске", models.Length);
             }
             catch (Exception error)
@@ -1624,6 +1672,133 @@ namespace Govori
                 }
                 cloudBusy = false;
                 Refresh();
+            }
+        }
+
+        private void RefreshUpdateButton()
+        {
+            var button = Get<Button>("UpdateButton");
+            if (button.Visibility != Visibility.Visible) return;
+            bool active = stop != null || microphone != null;
+            Version version = availableUpdate == null ? null : availableUpdate.Version;
+            string versionLabel = version == null ? null : version.ToString(version.Revision == 0 ? 3 : 4);
+            string label = updateDownload != null ? UiLanguage.Format("Загрузка · {0}%", updatePercent) :
+                checkingUpdate ? UiLanguage.Text("Проверяю…") :
+                version == null ? UiLanguage.Text("Обновления") : UiLanguage.Format("↑ Обновить до {0}", versionLabel);
+            bool highlight = version != null && updateDownload == null;
+            button.Content = label;
+            button.ToolTip = active ? UiLanguage.Text("Завершите запись или распознавание перед обновлением.") : label;
+            button.Background = highlight ? Lime : Ink;
+            if (highlight) button.Foreground = Ink;
+            else button.ClearValue(Control.ForegroundProperty);
+            button.IsEnabled = !closing && !active && !checkingUpdate && updateDownload == null;
+            AutomationProperties.SetName(button, label);
+        }
+
+        private async Task CheckUpdate(bool manual)
+        {
+            if (checkingUpdate || closing) return;
+            checkingUpdate = true;
+            RefreshUpdateButton();
+            try
+            {
+                using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+                    availableUpdate = await Updates.Check(timeout.Token);
+                if (manual && !closing && availableUpdate == null) SetStatus("Установлена актуальная версия.");
+            }
+            catch (Exception error)
+            {
+                if (manual && !closing)
+                    SetFailure(new Diagnostic("UPDATE-CHECK", "Не удалось проверить обновления. Проверьте интернет и доступ к GitHub.", Diagnostic.Details(error)).Message);
+            }
+            finally
+            {
+                checkingUpdate = false;
+                if (!closing) RefreshUpdateButton();
+            }
+        }
+
+        private async Task UpdateClicked()
+        {
+            if (closing || stop != null || microphone != null || updateDownload != null) return;
+            if (availableUpdate == null) await CheckUpdate(true);
+            if (availableUpdate == null || closing || stop != null || microphone != null || updateDownload != null) return;
+            string directory = null;
+            bool launched = false;
+            using (var cancellation = new CancellationTokenSource())
+            {
+                updateDownload = cancellation;
+                updatePercent = 0;
+                Refresh();
+                SetStatus("Скачиваю обновление…");
+                try
+                {
+                    directory = Updates.CreateStagingDirectory();
+                    var progress = new Progress<int>(percent =>
+                    {
+                        if (closing || updateDownload != cancellation) return;
+                        updatePercent = percent;
+                        RefreshUpdateButton();
+                    });
+                    await Updates.Download(availableUpdate, directory, progress, cancellation.Token);
+                    if (closing) return;
+                    Updates.StartInstaller(availableUpdate, directory, CaptureUpdateSession());
+                    launched = true;
+                    Window.Close();
+                }
+                catch (Exception error)
+                {
+                    availableUpdate = null;
+                    if (!closing)
+                        SetFailure(Diagnostic.FileOperation("UPDATE-DOWNLOAD", "Не удалось подготовить обновление.", error,
+                            "Проверьте подключение к GitHub и попробуйте ещё раз.").Message);
+                }
+                finally
+                {
+                    updateDownload = null;
+                    if (!launched) Updates.Cleanup(directory);
+                    if (!closing) Refresh();
+                }
+            }
+        }
+
+        private UpdateSession CaptureUpdateSession()
+        {
+            Job selected = Selected;
+            var language = (ComboBoxItem)Get<ComboBox>("Language").SelectedItem;
+            var model = Get<ComboBox>("ApiModels").SelectedItem as CloudModel;
+            return new UpdateSession
+            {
+                Source = selected == null ? null : selected.SourceId ?? selected.Path,
+                Language = (string)language.Tag,
+                Model = model == null ? null : model.Id,
+                LocalModel = LocalModel,
+                Api = IsApi,
+                Maximized = Window.WindowState == WindowState.Maximized
+            };
+        }
+
+        private void RestoreUpdateSession(UpdateSession session)
+        {
+            var localModels = Get<ComboBox>("LocalModels");
+            var localModel = localModels.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == session.LocalModel);
+            if (localModel != null) localModels.SelectedItem = localModel;
+            var languages = Get<ComboBox>("Language");
+            var language = languages.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == session.Language);
+            if (language != null) languages.SelectedItem = language;
+            var selected = session.Source == null ? null : items.FirstOrDefault(job =>
+                String.Equals(job.SourceId ?? job.Path, session.Source, StringComparison.OrdinalIgnoreCase));
+            if (selected != null)
+            {
+                var list = Get<ListBox>("JobsList");
+                list.SelectedItem = selected;
+                list.ScrollIntoView(selected);
+            }
+            if (session.Maximized) Window.WindowState = WindowState.Maximized;
+            if (session.Api)
+            {
+                resumeModel = session.Model;
+                Get<RadioButton>("ApiMode").IsChecked = true;
             }
         }
 

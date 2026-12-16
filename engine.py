@@ -12,6 +12,11 @@ from pathlib import Path
 
 RATE = 16_000
 API_URL = "https://api.openai.com/v1/audio/transcriptions"
+GIGAAM_REPO = "istupakov/gigaam-v4-onnx"
+GIGAAM_REVISION = "fd46e027c4be9f94f56d2aa53443aacf7dad340d"
+GIGAAM_WEIGHTS = "v4_ctc.int8.onnx"
+GIGAAM_WEIGHT_BYTES = 247_197_219
+GIGAAM_CONFIG = ("config.json", "v4_ctc_e2e_vocab.txt")
 
 
 class Failure(Exception):
@@ -184,9 +189,11 @@ def model_location(home, data, name):
     return None
 
 
-def download_whisper(name, cache):
-    from huggingface_hub import hf_hub_download, snapshot_download
+def download_weights(repo, filename, cache, revision=None, expected_bytes=None):
+    from huggingface_hub import hf_hub_download
     from tqdm.std import tqdm
+
+    reported = -1
 
     class WeightsProgress(tqdm):
         def __init__(self, *args, **kwargs):
@@ -194,12 +201,25 @@ def download_whisper(name, cache):
             super().__init__(*args, **kwargs)
 
         def display(self, msg=None, pos=None):
+            nonlocal reported
+            # Xet can report its individual downloads alongside the full file.
+            if expected_bytes is not None:
+                if self.total != expected_bytes or self.n <= reported:
+                    return
+                reported = self.n
             emit("download", received=int(self.n), total=int(self.total or 0))
+
+    return Path(hf_hub_download(repo, filename, revision=revision, cache_dir=cache,
+                                token=False, tqdm_class=WeightsProgress))
+
+
+def download_whisper(name, cache):
+    from huggingface_hub import snapshot_download
 
     emit("stage", activity="download", model=name)
     repo = f"Systran/faster-whisper-{name}"
     try:
-        weights = Path(hf_hub_download(repo, "model.bin", cache_dir=cache, token=False, tqdm_class=WeightsProgress))
+        weights = download_weights(repo, "model.bin", cache)
         location = Path(snapshot_download(
             repo, revision=weights.parent.name, cache_dir=cache, token=False,
             allow_patterns=["config.json", "tokenizer.json", "vocabulary.*", "preprocessor_config.json"],
@@ -310,6 +330,56 @@ def gpu_text(pipeline, audio, language, offset, batch_size):
     )
 
 
+def gigaam_engine(job):
+    try:
+        from huggingface_hub import snapshot_download, try_to_load_from_cache
+        from onnx_asr import load_model
+        from onnxruntime import SessionOptions
+    except (ImportError, OSError) as error:
+        raise Failure("GIGAAM-RUNTIME", "Не загрузился движок GigaAM v4. Обновите ГОВОРИ! целиком и проверьте Microsoft Visual C++ Redistributable x64.", error_detail(error)) from error
+
+    cache = Path(job["data"]) / "models"
+    cached = try_to_load_from_cache(GIGAAM_REPO, GIGAAM_WEIGHTS, revision=GIGAAM_REVISION, cache_dir=cache)
+    location = Path(cached).parent if isinstance(cached, str) else None
+    if location is None or not all((location / file).is_file() for file in GIGAAM_CONFIG):
+        emit("stage", activity="download", model="GigaAM v4")
+        try:
+            download_weights(GIGAAM_REPO, GIGAAM_WEIGHTS, cache, GIGAAM_REVISION, GIGAAM_WEIGHT_BYTES)
+            location = Path(snapshot_download(
+                GIGAAM_REPO, revision=GIGAAM_REVISION, cache_dir=cache, token=False,
+                allow_patterns=list(GIGAAM_CONFIG),
+            ))
+        except Exception as error:
+            raise Failure("GIGAAM-DOWNLOAD", "Не удалось скачать GigaAM v4. Проверьте доступ к huggingface.co и свободное место в %LOCALAPPDATA%, затем повторите запуск.", error_detail(error)) from error
+
+    emit("stage", activity="load", model="GigaAM v4")
+    try:
+        options = SessionOptions()
+        options.intra_op_num_threads = min(8, os.cpu_count() or 1)
+        return load_model("gigaam-v4-e2e-ctc", path=location, quantization="int8",
+                          providers=["CPUExecutionProvider"], sess_options=options)
+    except Exception as error:
+        raise Failure("GIGAAM-LOAD", "Не удалось открыть модель GigaAM v4. Проверьте доступ к папке models и повторите запуск.", error_detail(error)) from error
+
+
+def gigaam_text(model, audio, offset):
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    waveform = audio.astype("float32") / 32768.0
+    try:
+        intervals = get_speech_timestamps(
+            waveform, VadOptions(min_silence_duration_ms=500, speech_pad_ms=150))
+        lines = []
+        for interval in intervals:
+            start, end = interval["start"], interval["end"]
+            text = model.recognize(waveform[start:end], sample_rate=RATE).strip()
+            if text:
+                lines.append(f"[{clock(offset + start / RATE)} – {clock(offset + end / RATE)}] {text}")
+        return "\n".join(lines)
+    except Exception as error:
+        raise Failure("GIGAAM-TRANSCRIBE", "GigaAM v4 прервал распознавание. Повторите задание. Если ошибка повторится, скопируйте диагностику.", error_detail(error)) from error
+
+
 def api_text(client, audio, language, model):
     import httpx
 
@@ -401,16 +471,20 @@ def run(job):
             with httpx.Client(headers={"Authorization": "Bearer " + job["key"]},
                               timeout=httpx.Timeout(180, connect=15)) as client:
                 transcribe(container, stream, duration, job["language"], client=client, model=job["model"])
+        elif job["mode"] == "gigaam":
+            transcribe(container, stream, duration, "", gigaam=gigaam_engine(job), model="GigaAM v4")
         else:
             with gpu_engine(job) as (pipeline, batch_size, name):
                 transcribe(container, stream, duration, job["language"], pipeline=pipeline,
                            batch_size=batch_size, model=name)
 
 
-def transcribe(container, stream, duration, language, pipeline=None, client=None, model=None, batch_size=16):
+def transcribe(container, stream, duration, language, pipeline=None, client=None, model=None,
+               batch_size=16, gigaam=None):
     processed = 0
     billed = 0.0
-    for index, audio in enumerate(audio_blocks(container, stream, 120 if client else 180), 1):
+    chunk_seconds = 30 if gigaam is not None else 120 if client else 180
+    for index, audio in enumerate(audio_blocks(container, stream, chunk_seconds), 1):
         offset = processed / RATE
         processed += len(audio)
         end = processed / RATE
@@ -420,6 +494,8 @@ def transcribe(container, stream, duration, language, pipeline=None, client=None
             billed += seconds
             if text:
                 text = f"[{clock(offset)} – {clock(end)}] {text}\n"
+        elif gigaam is not None:
+            text = gigaam_text(gigaam, audio, offset)
         else:
             text = gpu_text(pipeline, audio, language, offset, batch_size)
         if text:

@@ -36,7 +36,7 @@ foreach ($name in @('bin', 'Scripts')) {
     }
     if (Test-Path -LiteralPath $scripts) { Remove-Item -LiteralPath $scripts -Recurse -Force }
 }
-& (Join-Path $runtime 'python.exe') -I -B -c 'import av, ctranslate2, faster_whisper, httpx, numpy; print("Portable runtime imports OK")'
+& (Join-Path $runtime 'python.exe') -I -B -c 'import av, ctranslate2, faster_whisper, httpx, numpy, onnx_asr; print("Portable runtime imports OK")'
 if ($LASTEXITCODE -ne 0) { throw 'The portable interpreter could not load its dependencies.' }
 & (Join-Path $PSScriptRoot 'build.ps1') -Output (Join-Path $Stage 'Govori.exe')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md'), (Join-Path $PSScriptRoot 'LICENSE'), (Join-Path $PSScriptRoot 'Govori-logo.svg') -Destination $Stage

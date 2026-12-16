@@ -174,6 +174,9 @@
                     <TextBlock Text="{DynamicResource 'ГОВОРИ!'}" FontFamily="Impact" FontSize="25" Foreground="#FFF9EC" VerticalAlignment="Center" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="UpdateButton" Style="{StaticResource ChromeButton}" Width="Auto" Height="28"
+                            Margin="0,0,6,0" Padding="10,0" FontSize="13" VerticalAlignment="Center"
+                            ToolTipService.ShowOnDisabled="True" Visibility="Collapsed"/>
                     <Button x:Name="UiLanguageButton" Style="{StaticResource ChromeButton}" Width="63" FontSize="13"
                             ToolTip="{DynamicResource 'Язык интерфейса'}" AutomationProperties.Name="{DynamicResource 'Язык интерфейса'}">
                         <Button.ContextMenu>
@@ -293,12 +296,17 @@
                     <Grid Margin="9,0">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <RadioButton x:Name="GpuMode" Style="{StaticResource Mode}" Content="NVIDIA · GPU" GroupName="Engine" IsChecked="True"/>
+                            <RadioButton x:Name="GpuMode" Style="{StaticResource Mode}" Content="{DynamicResource 'Локально'}" GroupName="Engine" IsChecked="True"/>
                             <RadioButton x:Name="ApiMode" Style="{StaticResource Mode}" Content="OpenAI · API" GroupName="Engine" Margin="5,0,0,0"/>
+                            <ComboBox x:Name="LocalModels" Width="182" Height="35" VerticalContentAlignment="Center" Margin="7,0,0,0" AutomationProperties.Name="{DynamicResource 'Локальная модель'}" ToolTip="{DynamicResource 'Локальная модель'}">
+                                <ComboBoxItem Content="Whisper · GPU" Tag="gpu" IsSelected="True"/>
+                                <ComboBoxItem Content="GigaAM v4 · CPU" Tag="gigaam"/>
+                            </ComboBox>
                             <Button x:Name="GpuSetup" Style="{StaticResource Button}" Content="{DynamicResource 'Проверка GPU…'}" Margin="6,0,0,0" AutomationProperties.Name="{DynamicResource 'Настройка GPU'}"/>
                             <ComboBox x:Name="ApiModels" Width="200" Height="35" DisplayMemberPath="Label" VerticalContentAlignment="Center" Margin="7,0,0,0" Visibility="Collapsed" AutomationProperties.Name="{DynamicResource 'Модель OpenAI'}" />
                         </StackPanel>
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock x:Name="GigaAmLanguage" Text="{DynamicResource 'RU / EN · авто'}" VerticalAlignment="Center" Visibility="Collapsed"/>
                             <ComboBox x:Name="Language" Width="110" Height="35" VerticalContentAlignment="Center" AutomationProperties.Name="{DynamicResource 'Язык распознавания'}" ToolTip="{DynamicResource 'Язык распознавания'}">
                                 <ComboBoxItem Content="{DynamicResource 'Авто'}" Tag=""/><ComboBoxItem Content="{DynamicResource 'Русский'}" Tag="ru" IsSelected="True"/><ComboBoxItem Content="English" Tag="en"/>
                             </ComboBox>
